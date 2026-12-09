@@ -172,6 +172,15 @@ def load_dense(out: Path, stem: str) -> dict:
             "acquired": acquired, "channel_mz": channel_mz, "abundance": abundance}  # fmt: skip
 
 
+def first_by(table: pa.Table, keys: list[str], values: list[str]) -> pa.Table:
+    """One row per key: each value's first (batches repeat scans and channels; the values agree).
+    Named, not positional: pyarrow puts the aggregates before the keys."""
+    g = table.group_by(keys, use_threads=False).aggregate([(v, "first") for v in values])
+    return pa.table(
+        {**{k: g.column(k) for k in keys}, **{v: g.column(f"{v}_first") for v in values}}
+    )
+
+
 def write_atomic(table: pa.Table, path: Path, **kw) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     pq.write_table(table, tmp, **kw)
@@ -272,20 +281,15 @@ def main() -> int:
             cells = res.table("isotope_cells").sort_by(
                 [("target_id", "ascending"), ("scan", "ascending")]
             )
-            stats = (
-                res.table("scan_stats")
-                .group_by("scan")
-                .aggregate([(c, "first") for c in ("iit_ms", "tic", "floor")])
-            )
-            stats = stats.rename_columns(["scan", "iit_ms", "tic", "floor"])
-            chans = (
-                res.table("query_channels")
-                .group_by(["target_id", "isotope"])
-                .aggregate([("mz", "first"), ("abundance", "first")])
-                .rename_columns(["target_id", "isotope", "mz", "abundance"])
+            stats = first_by(res.table("scan_stats"), ["scan"], ["iit_ms", "tic", "floor"])
+            chans = first_by(
+                res.table("query_channels"), ["target_id", "isotope"], ["mz", "abundance"]
             )
         finally:
             shutil.rmtree(spill, ignore_errors=True)
+        stats = stats.set_column(
+            0, "scan", stats.column("scan").cast(ms1.schema.field("scan").type)
+        )
         scans = ms1.join(stats, "scan", join_type="left outer").sort_by("scan")
         tinfo = queries.select(["target_id", "peptide_id", "precursor_charge", "modified_sequence"])
         tinfo = tinfo.join(qinfo, "target_id").sort_by("target_id")
