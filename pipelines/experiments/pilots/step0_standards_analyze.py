@@ -28,7 +28,11 @@ Per standard (all its charges pooled, ranked by score):
   often a large residual flags a wrong rank 1, and the hit rate of the top-5 region nearest the
   prediction.
 
-Pilot analysis (edge code; pandas allowed). Writes ``per_ion.parquet``, ``per_standard.parquet``,
+Also reported: rank 1 by total flux instead of the screen score (a standard should be the brightest
+thing on its channels). ``mode_pick`` and ``order_pick`` are blank where they could not be computed;
+``n_mode`` and ``n_order`` count where they were.
+
+Pilot analysis (edge code; pandas allowed). Writes ``regions.parquet`` (every region), ``per_ion.parquet``, ``per_standard.parquet``,
 ``detection.parquet`` and ``step0_analysis.json`` and prints the summary tables.
 """
 
@@ -155,7 +159,7 @@ def main() -> int:
     stems = [s for s in sample.index if (out / "rows" / f"{s}.parquet").exists()]
     print(f"{len(stems)} runs with rows", flush=True)
 
-    ion_rows, cand_rows, det_rows, offsets = [], [], [], {}
+    ion_rows, cand_rows, det_rows, flux_rows, all_regions, offsets = [], [], [], [], [], {}
     truth: dict[str, pd.DataFrame] = {}
     for n, stem in enumerate(stems, 1):
         meta = sample.loc[stem]
@@ -186,6 +190,11 @@ def main() -> int:
             for c in ("stem", "dataset", "injection", "instrument_serial"):
                 reg[c] = stem if c == "stem" else meta[c]
             reg["rule"] = key
+            all_regions.append(reg)
+            top_flux = reg.loc[reg.groupby("sid")["flux_sum"].idxmax()]
+            flux_rows.append(pd.DataFrame({"stem": stem, "rule": key, "sid": top_flux["sid"].to_numpy(),
+                                           "flux1_holds": top_flux["holds"].to_numpy(),
+                                           "flux1_apex": top_flux["apex_rt"].to_numpy()}))  # fmt: skip
             cand_rows.append(
                 reg[reg["rank_std"] <= TOP_K][
                     [
@@ -224,6 +233,8 @@ def main() -> int:
     cand = pd.concat(cand_rows, ignore_index=True)
     cand["set"] = cand["sid"].map(std["set"])
     cand["proforma"] = cand["sid"].map(std["proforma"])
+    flux1 = pd.concat(flux_rows, ignore_index=True)
+    pd.concat(all_regions, ignore_index=True).to_parquet(out / "regions.parquet")
 
     # per (run, standard, rule): the rank-1 region over all charges, and whether any region holds the PSM
     rules = list(RULES)
@@ -250,6 +261,9 @@ def main() -> int:
             .rename("best_true_rank_ion")
         )
         d = d.merge(anyr, left_on=["stem", "sid"], right_index=True, how="left")
+        d = d.merge(
+            flux1[flux1["rule"] == key].drop(columns="rule"), on=["stem", "sid"], how="left"
+        )
         d = d.rename(columns={"holds": "r1_holds"})
         d["detected"] = d["apex_rt"].notna()
         d["psm_rt"] = [truth[s]["psm_rt"].get(std.at[i, "residues"], np.nan) if len(truth[s]) else np.nan
@@ -257,12 +271,12 @@ def main() -> int:
         d["instrument_serial"] = d["stem"].map(sample["instrument_serial"])
         full.append(d)
     per = pd.concat(full, ignore_index=True)
-    for c in ("r1_holds", "top5_holds"):
+    for c in ("r1_holds", "top5_holds", "flux1_holds"):
         per[c] = per[c].fillna(False).astype(bool)
 
     # mode across runs (leave the run out), per (rule, standard, dataset, instrument)
     per["mode_rt"] = np.nan
-    per["mode_holds"] = False
+    per["mode_holds"] = np.nan  # NaN: not computed (too few runs in the group)
     per["mode_agree"] = np.nan
     for (key, sid, ds, inst), g in per[per["detected"]].groupby(
         ["rule", "sid", "dataset", "instrument_serial"]
@@ -277,13 +291,13 @@ def main() -> int:
             per.at[idx, "mode_agree"] = float(abs(apex[i] - allmode) <= 60)
             c = cand_of.get((key, per.at[idx, "stem"], sid), no_cand)
             pick = pick_nearest(c, m, args.pick_max_s)
-            per.at[idx, "mode_holds"] = bool(pick["holds"]) if pick is not None else False
+            per.at[idx, "mode_holds"] = float(bool(pick["holds"])) if pick is not None else 0.0
 
     # elution order per (rule, run, standard set)
     per["ref_rt"] = np.nan
     per["ref_source"] = None
     per["order_resid"] = np.nan
-    per["order_holds"] = False
+    per["order_holds"] = np.nan  # NaN: not computed (too few anchors)
     psm_by_ds = per[per["rule"] == rules[0]][["stem", "dataset", "sid", "psm_rt"]]
     for (key, stem), g in per.groupby(["rule", "stem"]):
         ds = sample.at[stem, "dataset"]
@@ -316,7 +330,7 @@ def main() -> int:
                 per.at[idx, "order_resid"] = y[i] - pred
                 c = cand_of.get((key, stem, gs.at[idx, "sid"]), no_cand)
                 pick = pick_nearest(c, pred, args.pick_max_s)
-                per.at[idx, "order_holds"] = bool(pick["holds"]) if pick is not None else False
+                per.at[idx, "order_holds"] = float(bool(pick["holds"])) if pick is not None else 0.0
 
     per.to_parquet(out / "per_standard.parquet")
     ion.to_parquet(out / "per_ion.parquet")
@@ -335,8 +349,11 @@ def main() -> int:
             "rank1": g["r1_holds"].mean().round(3),
             "top5": g["top5_holds"].mean().round(3),
             "any_region": g["best_true_rank_ion"].apply(lambda s: s.notna().mean()).round(3),
+            "flux_rank1": g["flux1_holds"].mean().round(3),
             "mode_pick": g["mode_holds"].mean().round(3),
+            "n_mode": g["mode_holds"].count(),
             "order_pick": g["order_holds"].mean().round(3),
+            "n_order": g["order_holds"].count(),
             "med_abs_apex_err_s": g.apply(lambda x: (x["apex_rt"] - x["psm_rt"])[x["r1_holds"]].abs().median()).round(1),
         })  # fmt: skip
 
